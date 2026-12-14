@@ -1,0 +1,170 @@
+import Foundation
+import WebKit
+
+struct FoundMedia: Identifiable {
+    let id = UUID()
+    let url: String
+    let how: String
+    var mime: String
+    let page: String
+    let frame: WKFrameInfo?
+
+    var isBlob: Bool { url.hasPrefix("blob:") }
+
+    var displayName: String {
+        if isBlob { return "页面内音频（blob）" }
+        if let u = URL(string: url) {
+            let last = u.lastPathComponent.removingPercentEncoding ?? u.lastPathComponent
+            if !last.isEmpty && last != "/" { return last }
+            return u.host ?? url
+        }
+        return url
+    }
+
+    var host: String {
+        if isBlob { return URL(string: String(url.dropFirst(5)))?.host ?? "blob" }
+        return URL(string: url)?.host ?? ""
+    }
+
+    var tag: String {
+        let src: String
+        switch how {
+        case "audio": src = "<audio>"
+        case "video": src = "<video>"
+        case "source": src = "<source>"
+        case "fetch", "xhr": src = "网络请求"
+        case "link": src = "链接"
+        case "resource": src = "已加载资源"
+        case "blob": src = "blob"
+        case "page": src = "直接打开"
+        default: src = how
+        }
+        return mime.isEmpty ? src : "\(src) · \(mime)"
+    }
+}
+
+@MainActor
+final class BrowserModel: NSObject, ObservableObject {
+    @Published var found: [FoundMedia] = []
+    @Published var address = ""
+    @Published var canGoBack = false
+    @Published var canGoForward = false
+    @Published var isLoading = false
+    @Published var progress: Double = 0
+    var editingAddress = false
+
+    let webView: WKWebView
+    private var observers: [NSKeyValueObservation] = []
+    private static let lastURLKey = "lastURL"
+
+    override init() {
+        let config = WKWebViewConfiguration()
+        config.allowsInlineMediaPlayback = true
+        config.mediaTypesRequiringUserActionForPlayback = []
+        config.applicationNameForUserAgent = "Version/18.0 Mobile/15E148 Safari/604.1"
+        let ucc = WKUserContentController()
+        ucc.addUserScript(WKUserScript(source: snifferJS, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        config.userContentController = ucc
+        webView = WKWebView(frame: .zero, configuration: config)
+        super.init()
+
+        ucc.add(MessageRelay(self), contentWorld: .page, name: "wa")
+        webView.navigationDelegate = self
+        webView.uiDelegate = self
+        webView.allowsBackForwardNavigationGestures = true
+
+        observers = [
+            webView.observe(\.url, options: [.new]) { [weak self] wv, _ in
+                Task { @MainActor in self?.urlChanged(wv.url) }
+            },
+            webView.observe(\.canGoBack, options: [.new]) { [weak self] wv, _ in
+                Task { @MainActor in self?.canGoBack = wv.canGoBack }
+            },
+            webView.observe(\.canGoForward, options: [.new]) { [weak self] wv, _ in
+                Task { @MainActor in self?.canGoForward = wv.canGoForward }
+            },
+            webView.observe(\.isLoading, options: [.new]) { [weak self] wv, _ in
+                Task { @MainActor in self?.isLoading = wv.isLoading }
+            },
+            webView.observe(\.estimatedProgress, options: [.new]) { [weak self] wv, _ in
+                Task { @MainActor in self?.progress = wv.estimatedProgress }
+            },
+        ]
+
+        if let last = UserDefaults.standard.string(forKey: Self.lastURLKey), let u = URL(string: last) {
+            address = last
+            webView.load(URLRequest(url: u))
+        }
+    }
+
+    func go(_ text: String) {
+        var t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return }
+        if !t.lowercased().hasPrefix("http://") && !t.lowercased().hasPrefix("https://") {
+            t = "https://" + t
+        }
+        guard let u = URL(string: t) else { return }
+        webView.load(URLRequest(url: u))
+    }
+
+    func reloadOrStop() {
+        if webView.isLoading { webView.stopLoading() } else { webView.reload() }
+    }
+
+    private func urlChanged(_ u: URL?) {
+        guard let u else { return }
+        if !editingAddress { address = u.absoluteString }
+        if u.scheme == "http" || u.scheme == "https" {
+            UserDefaults.standard.set(u.absoluteString, forKey: Self.lastURLKey)
+        }
+    }
+
+    func receive(_ m: WKScriptMessage) {
+        guard let d = m.body as? [String: Any], let url = d["url"] as? String else { return }
+        add(url: url,
+            how: d["how"] as? String ?? "",
+            mime: d["mime"] as? String ?? "",
+            page: d["page"] as? String ?? "",
+            frame: m.frameInfo)
+    }
+
+    func add(url: String, how: String, mime: String, page: String, frame: WKFrameInfo?) {
+        if let i = found.firstIndex(where: { $0.url == url }) {
+            if found[i].mime.isEmpty && !mime.isEmpty { found[i].mime = mime }
+            return
+        }
+        found.insert(FoundMedia(url: url, how: how, mime: mime, page: page, frame: frame), at: 0)
+    }
+}
+
+extension BrowserModel: WKNavigationDelegate, WKUIDelegate {
+    func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse) async -> WKNavigationResponsePolicy {
+        let r = navigationResponse.response
+        if let m = r.mimeType?.lowercased(), m.hasPrefix("audio/") || m.contains("mpegurl"), let u = r.url {
+            add(url: u.absoluteString, how: "page", mime: m, page: webView.url?.absoluteString ?? "", frame: nil)
+            if !navigationResponse.canShowMIMEType { return .cancel }
+        }
+        return .allow
+    }
+
+    // target="_blank" 的链接在当前页打开
+    func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
+                 for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+        if navigationAction.targetFrame == nil { webView.load(navigationAction.request) }
+        return nil
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        webView.reload()
+    }
+}
+
+/// 避免 WKUserContentController 强引用 BrowserModel
+@MainActor
+final class MessageRelay: NSObject, WKScriptMessageHandler {
+    weak var target: BrowserModel?
+    init(_ t: BrowserModel) { target = t }
+    func userContentController(_ c: WKUserContentController, didReceive message: WKScriptMessage) {
+        target?.receive(message)
+    }
+}

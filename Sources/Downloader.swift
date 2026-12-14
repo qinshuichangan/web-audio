@@ -1,0 +1,257 @@
+import Foundation
+import WebKit
+
+enum DLState: Equatable {
+    case running(Int64, Int64)   // 已下载字节, 总字节（0 = 未知）
+    case done(URL)
+    case failed(String)
+}
+
+enum DLError: LocalizedError {
+    case http(Int)
+    case notMedia(String)
+    case page(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .http(let c): return "服务器返回 \(c)"
+        case .notMedia(let m): return "拿到的是网页（\(m)），不是音频"
+        case .page(let m): return m
+        }
+    }
+}
+
+@MainActor
+final class Downloader: ObservableObject {
+    @Published var states: [String: DLState] = [:]
+    @Published var files: [URL] = []
+
+    static var folder: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+    }
+
+    init() { refreshFiles() }
+
+    func refreshFiles() {
+        let fm = FileManager.default
+        let urls = (try? fm.contentsOfDirectory(at: Self.folder,
+                                                includingPropertiesForKeys: [.creationDateKey, .isDirectoryKey],
+                                                options: [.skipsHiddenFiles])) ?? []
+        files = urls
+            .filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) != true }
+            .sorted {
+                let a = (try? $0.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast
+                let b = (try? $1.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast
+                return a > b
+            }
+    }
+
+    func delete(_ url: URL) {
+        try? FileManager.default.removeItem(at: url)
+        for (k, v) in states where v == .done(url) { states[k] = nil }
+        refreshFiles()
+    }
+
+    func start(_ item: FoundMedia, in web: WKWebView) {
+        if case .running = states[item.url] { return }
+        states[item.url] = .running(0, 0)
+        Task {
+            do {
+                let saved = try await fetch(item, web)
+                states[item.url] = .done(saved)
+                refreshFiles()
+            } catch {
+                states[item.url] = .failed(error.localizedDescription)
+            }
+        }
+    }
+
+    // 先由 App 直接下载（带上网页的 Cookie），不行再让网页自己去读
+    private func fetch(_ item: FoundMedia, _ web: WKWebView) async throws -> URL {
+        var firstError: Error?
+        if !item.isBlob, let u = URL(string: item.url), let s = u.scheme?.lowercased(), s == "http" || s == "https" {
+            do { return try await direct(item, u, web) } catch { firstError = error }
+        }
+        do {
+            return try await viaPage(item, web)
+        } catch {
+            if let firstError {
+                throw DLError.page("直接下载失败：\(firstError.localizedDescription)；网页内读取也失败：\(error.localizedDescription)")
+            }
+            throw error
+        }
+    }
+
+    private func direct(_ item: FoundMedia, _ u: URL, _ web: WKWebView) async throws -> URL {
+        let cookies: [HTTPCookie] = await withCheckedContinuation { c in
+            web.configuration.websiteDataStore.httpCookieStore.getAllCookies { c.resume(returning: $0) }
+        }
+        for ck in cookies { HTTPCookieStorage.shared.setCookie(ck) }
+
+        var req = URLRequest(url: u)
+        if let ua = try? await web.evaluateJavaScript("navigator.userAgent") as? String {
+            req.setValue(ua, forHTTPHeaderField: "User-Agent")
+        }
+        if !item.page.isEmpty { req.setValue(item.page, forHTTPHeaderField: "Referer") }
+
+        let key = item.url
+        let fetcher = Fetcher { written, total in
+            Task { @MainActor [weak self] in
+                guard let self, case .running = self.states[key] else { return }
+                self.states[key] = .running(written, total)
+            }
+        }
+        let (tmp, resp) = try await fetcher.run(req)
+        if let h = resp as? HTTPURLResponse, !(200..<300).contains(h.statusCode) {
+            try? FileManager.default.removeItem(at: tmp)
+            throw DLError.http(h.statusCode)
+        }
+        if let m = resp.mimeType?.lowercased(), m.hasPrefix("text/") {
+            try? FileManager.default.removeItem(at: tmp)
+            throw DLError.notMedia(m)
+        }
+        let name = Naming.fileName(suggested: resp.suggestedFilename, url: u, mime: resp.mimeType ?? item.mime)
+        return try Naming.place(tmp, name: name)
+    }
+
+    private func viaPage(_ item: FoundMedia, _ web: WKWebView) async throws -> URL {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        fm.createFile(atPath: tmp.path, contents: nil)
+        let handle = try FileHandle(forWritingTo: tmp)
+        var ok = false
+        defer {
+            try? handle.close()
+            if !ok { try? fm.removeItem(at: tmp) }
+        }
+
+        let chunk = 4 * 1024 * 1024
+        var start = 0
+        var total = 0
+        var type = item.mime
+        var frame = item.frame
+        repeat {
+            let args: [String: Any] = ["u": item.url, "s": start, "n": chunk]
+            let result: Any?
+            do {
+                result = try await web.callAsyncJavaScript(readChunkJS, arguments: args, in: frame, contentWorld: .page)
+            } catch {
+                // 原来的 iframe 可能已经没了，换主页面再试一次
+                guard frame != nil, start == 0 else { throw error }
+                frame = nil
+                result = try await web.callAsyncJavaScript(readChunkJS, arguments: args, in: nil, contentWorld: .page)
+            }
+            guard let d = result as? [String: Any],
+                  let b64 = d["data"] as? String,
+                  let size = (d["size"] as? NSNumber)?.intValue,
+                  let data = Data(base64Encoded: b64) else {
+                throw DLError.page("网页返回的数据不对")
+            }
+            if let t = d["type"] as? String, !t.isEmpty { type = t }
+            total = size
+            if data.isEmpty { break }
+            try handle.write(contentsOf: data)
+            start += data.count
+            states[item.url] = .running(Int64(start), Int64(total))
+        } while start < total
+        try handle.close()
+
+        let lowerType = type.lowercased()
+        if lowerType.hasPrefix("text/") { throw DLError.notMedia(lowerType) }
+        let name = Naming.fileName(suggested: nil, url: URL(string: item.url), mime: type)
+        let saved = try Naming.place(tmp, name: name)
+        ok = true
+        return saved
+    }
+}
+
+/// 带进度的下载
+final class Fetcher: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+    private let onProgress: @Sendable (Int64, Int64) -> Void
+    private var cont: CheckedContinuation<(URL, URLResponse), Error>?
+    private var savedTo: URL?
+
+    init(onProgress: @escaping @Sendable (Int64, Int64) -> Void) {
+        self.onProgress = onProgress
+    }
+
+    func run(_ req: URLRequest) async throws -> (URL, URLResponse) {
+        try await withCheckedThrowingContinuation { c in
+            self.cont = c
+            let session = URLSession(configuration: .default, delegate: self, delegateQueue: nil)
+            session.downloadTask(with: req).resume()
+        }
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64,
+                    totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
+        onProgress(totalBytesWritten, max(totalBytesExpectedToWrite, 0))
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        if (try? FileManager.default.moveItem(at: location, to: tmp)) != nil { savedTo = tmp }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        session.finishTasksAndInvalidate()
+        let c = cont
+        cont = nil
+        if let error { c?.resume(throwing: error); return }
+        guard let f = savedTo, let r = task.response else {
+            c?.resume(throwing: URLError(.cannotCreateFile))
+            return
+        }
+        c?.resume(returning: (f, r))
+    }
+}
+
+enum Naming {
+    static let extByMime: [String: String] = [
+        "audio/mpeg": "mp3", "audio/mp3": "mp3",
+        "audio/mp4": "m4a", "audio/x-m4a": "m4a", "audio/m4a": "m4a",
+        "audio/aac": "aac", "audio/aacp": "aac",
+        "audio/wav": "wav", "audio/x-wav": "wav", "audio/wave": "wav",
+        "audio/ogg": "ogg", "audio/opus": "opus", "audio/webm": "webm",
+        "audio/flac": "flac", "audio/x-flac": "flac",
+        "audio/amr": "amr",
+        "application/vnd.apple.mpegurl": "m3u8", "application/x-mpegurl": "m3u8", "audio/mpegurl": "m3u8",
+        "video/mp4": "mp4", "video/webm": "webm",
+    ]
+
+    static func fileName(suggested: String?, url: URL?, mime: String?) -> String {
+        var base = suggested ?? ""
+        if base.isEmpty || base.lowercased() == "unknown" {
+            base = url.map { $0.lastPathComponent.removingPercentEncoding ?? $0.lastPathComponent } ?? ""
+        }
+        if url?.scheme == "blob" || base.isEmpty || base == "/" {
+            let f = DateFormatter()
+            f.dateFormat = "yyyyMMdd_HHmmss"
+            base = "audio_" + f.string(from: Date())
+        }
+        base = base.replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: ":", with: "_")
+        if base.count > 120 { base = String(base.prefix(120)) }
+        if (base as NSString).pathExtension.isEmpty,
+           let m = mime?.lowercased().split(separator: ";").first.map({ $0.trimmingCharacters(in: .whitespaces) }),
+           let e = extByMime[m] {
+            base += "." + e
+        }
+        return base
+    }
+
+    /// 移到 Documents（「文件」App 里能看到），重名自动加 -2、-3…
+    static func place(_ tmp: URL, name: String) throws -> URL {
+        let fm = FileManager.default
+        let folder = Downloader.folder
+        let stem = (name as NSString).deletingPathExtension
+        let ext = (name as NSString).pathExtension
+        var dest = folder.appendingPathComponent(name)
+        var n = 2
+        while fm.fileExists(atPath: dest.path) {
+            dest = folder.appendingPathComponent(ext.isEmpty ? "\(stem)-\(n)" : "\(stem)-\(n).\(ext)")
+            n += 1
+        }
+        try fm.moveItem(at: tmp, to: dest)
+        return dest
+    }
+}
