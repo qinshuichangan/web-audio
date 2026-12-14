@@ -169,8 +169,7 @@ struct FilesView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var editMode: EditMode = .inactive
     @State private var selection = Set<URL>()
-    @State private var exportURLs: [URL] = []
-    @State private var showExporter = false
+    @State private var exportedCount: Int?
     @State private var renaming: URL?
     @State private var newName = ""
     @State private var renameError: String?
@@ -218,8 +217,14 @@ struct FilesView: View {
                 ToolbarItem(placement: .bottomBar) {
                     if selecting {
                         Button {
-                            exportURLs = downloader.files.filter { selection.contains($0) }
-                            showExporter = true
+                            let urls = downloader.files.filter { selection.contains($0) }
+                            FolderExporter.present(urls) { done in
+                                if done {
+                                    exportedCount = urls.count
+                                    editMode = .inactive
+                                    selection.removeAll()
+                                }
+                            }
                         } label: {
                             Label("导出到「文件」（\(selection.count)）", systemImage: "square.and.arrow.down.on.square")
                         }
@@ -227,12 +232,10 @@ struct FilesView: View {
                     }
                 }
             }
-            .sheet(isPresented: $showExporter) {
-                FolderExporter(urls: exportURLs) { done in
-                    showExporter = false
-                    if done { editMode = .inactive; selection.removeAll() }
-                }
-                .ignoresSafeArea()
+            .alert("导出完成", isPresented: Binding(get: { exportedCount != nil }, set: { if !$0 { exportedCount = nil } })) {
+                Button("好") { exportedCount = nil }
+            } message: {
+                Text("已导出 \(exportedCount ?? 0) 个文件")
             }
             .alert("重命名", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
                 TextField("新名字", text: $newName)
@@ -289,30 +292,42 @@ struct FilesView: View {
     }
 }
 
-/// 系统的「存储到文件」：选一个文件夹，把这些文件复制过去
-struct FolderExporter: UIViewControllerRepresentable {
-    let urls: [URL]
-    let onFinish: (Bool) -> Void
+/// 系统的「存储到文件」：选一个文件夹，把这些文件复制过去。
+/// 直接用 UIKit 弹出（包在 SwiftUI 的 sheet 里时「保存」按钮没反应）
+@MainActor
+final class FolderExporter: NSObject, UIDocumentPickerDelegate {
+    private static var current: FolderExporter?   // 选择器只弱引用 delegate，这里留住
+    private let onFinish: (Bool) -> Void
 
-    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+    private init(onFinish: @escaping (Bool) -> Void) { self.onFinish = onFinish }
+
+    static func present(_ urls: [URL], onFinish: @escaping (Bool) -> Void) {
+        guard !urls.isEmpty, let top = topViewController() else { return }
+        let exporter = FolderExporter(onFinish: onFinish)
+        current = exporter
         let picker = UIDocumentPickerViewController(forExporting: urls, asCopy: true)
-        picker.delegate = context.coordinator
-        return picker
+        picker.delegate = exporter
+        picker.modalPresentationStyle = .formSheet
+        top.present(picker, animated: true)
     }
 
-    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
+    private static func topViewController() -> UIViewController? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let scene = scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
+        let window = scene?.windows.first { $0.isKeyWindow } ?? scene?.windows.first
+        var vc = window?.rootViewController
+        while let p = vc?.presentedViewController, !p.isBeingDismissed { vc = p }
+        return vc
+    }
 
-    func makeCoordinator() -> Coordinator { Coordinator(onFinish: onFinish) }
+    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        onFinish(true)
+        Self.current = nil
+    }
 
-    final class Coordinator: NSObject, UIDocumentPickerDelegate {
-        let onFinish: (Bool) -> Void
-        init(onFinish: @escaping (Bool) -> Void) { self.onFinish = onFinish }
-        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
-            onFinish(true)
-        }
-        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
-            onFinish(false)
-        }
+    func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+        onFinish(false)
+        Self.current = nil
     }
 }
 
