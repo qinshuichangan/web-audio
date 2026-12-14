@@ -1,9 +1,11 @@
 import Foundation
 import WebKit
+import CryptoKit
 
 enum DLState: Equatable {
     case running(Int64, Int64)   // 已下载字节, 总字节（0 = 未知）
     case done(URL)
+    case already(URL)            // 以前下载过，没有再存一份
     case failed(String)
 }
 
@@ -26,11 +28,31 @@ final class Downloader: ObservableObject {
     @Published var states: [String: DLState] = [:]
     @Published var files: [URL] = []
 
+    /// 音频地址 → 文件名（下载过的地址不再下载）
+    private var urlIndex: [String: String]
+    /// 文件名 → 内容的 SHA-256（地址变了但内容一样的，也不再存一份）
+    private var hashIndex: [String: String]
+    private static let urlIndexKey = "urlIndex"
+    private static let hashIndexKey = "hashIndex"
+
     nonisolated static var folder: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
     }
 
-    init() { refreshFiles() }
+    init() {
+        urlIndex = UserDefaults.standard.dictionary(forKey: Self.urlIndexKey) as? [String: String] ?? [:]
+        hashIndex = UserDefaults.standard.dictionary(forKey: Self.hashIndexKey) as? [String: String] ?? [:]
+        refreshFiles()
+    }
+
+    private func saveIndex() {
+        UserDefaults.standard.set(urlIndex, forKey: Self.urlIndexKey)
+        UserDefaults.standard.set(hashIndex, forKey: Self.hashIndexKey)
+    }
+
+    private func exists(_ name: String) -> Bool {
+        FileManager.default.fileExists(atPath: Self.folder.appendingPathComponent(name).path)
+    }
 
     func refreshFiles() {
         let fm = FileManager.default
@@ -46,19 +68,47 @@ final class Downloader: ObservableObject {
             }
     }
 
+    /// 列表里显示的状态：这次下载的，或者以前下载过、文件还在的
+    func state(for item: FoundMedia) -> DLState? {
+        if let s = states[item.url] {
+            switch s {
+            case .done(let u), .already(let u):
+                if !FileManager.default.fileExists(atPath: u.path) { return nil }
+            default: break
+            }
+            return s
+        }
+        if let name = urlIndex[item.url], exists(name) {
+            return .already(Self.folder.appendingPathComponent(name))
+        }
+        return nil
+    }
+
     func delete(_ url: URL) {
         try? FileManager.default.removeItem(at: url)
-        for (k, v) in states where v == .done(url) { states[k] = nil }
+        let name = url.lastPathComponent
+        hashIndex[name] = nil
+        for (k, v) in urlIndex where v == name { urlIndex[k] = nil }
+        for (k, v) in states where v == .done(url) || v == .already(url) { states[k] = nil }
+        saveIndex()
         refreshFiles()
     }
 
     func start(_ item: FoundMedia, in web: WKWebView) {
-        if case .running = states[item.url] { return }
+        switch state(for: item) {
+        case .running, .done, .already: return
+        default: break
+        }
+        // 标题还没拿到、而且还在同一个页面上，就用现在的标题
+        var title = item.title
+        if title.isEmpty, web.url?.absoluteString == item.mainPage { title = web.title ?? "" }
+
         states[item.url] = .running(0, 0)
         Task {
             do {
-                let saved = try await fetch(item, web)
-                states[item.url] = .done(saved)
+                let (tmp, rawName) = try await fetch(item, web)
+                let name = Naming.withTitle(title, fallback: rawName)
+                states[item.url] = try await finish(tmp, name: name, url: item.url)
                 refreshFiles()
             } catch {
                 states[item.url] = .failed(error.localizedDescription)
@@ -66,8 +116,39 @@ final class Downloader: ObservableObject {
         }
     }
 
+    /// 内容和已有文件一样就丢掉新下载的，否则按名字保存
+    private func finish(_ tmp: URL, name: String, url: String) async throws -> DLState {
+        let folder = Self.folder
+        let newHash = try await Task.detached { try Hashing.sha256(tmp) }.value
+
+        // 补算还没记录过的旧文件
+        let known = hashIndex
+        let missing = files.map(\.lastPathComponent).filter { known[$0] == nil }
+        if !missing.isEmpty {
+            let computed: [String: String] = await Task.detached {
+                var r: [String: String] = [:]
+                for n in missing { r[n] = try? Hashing.sha256(folder.appendingPathComponent(n)) }
+                return r
+            }.value
+            hashIndex.merge(computed) { _, b in b }
+        }
+
+        if let same = hashIndex.first(where: { $0.value == newHash && exists($0.key) })?.key {
+            try? FileManager.default.removeItem(at: tmp)
+            urlIndex[url] = same
+            saveIndex()
+            return .already(folder.appendingPathComponent(same))
+        }
+
+        let saved = try Naming.place(tmp, name: name)
+        hashIndex[saved.lastPathComponent] = newHash
+        urlIndex[url] = saved.lastPathComponent
+        saveIndex()
+        return .done(saved)
+    }
+
     // 先由 App 直接下载（带上网页的 Cookie），不行再让网页自己去读
-    private func fetch(_ item: FoundMedia, _ web: WKWebView) async throws -> URL {
+    private func fetch(_ item: FoundMedia, _ web: WKWebView) async throws -> (URL, String) {
         var firstError: Error?
         if !item.isBlob, let u = URL(string: item.url), let s = u.scheme?.lowercased(), s == "http" || s == "https" {
             do { return try await direct(item, u, web) } catch { firstError = error }
@@ -82,7 +163,7 @@ final class Downloader: ObservableObject {
         }
     }
 
-    private func direct(_ item: FoundMedia, _ u: URL, _ web: WKWebView) async throws -> URL {
+    private func direct(_ item: FoundMedia, _ u: URL, _ web: WKWebView) async throws -> (URL, String) {
         let cookies: [HTTPCookie] = await withCheckedContinuation { c in
             web.configuration.websiteDataStore.httpCookieStore.getAllCookies { c.resume(returning: $0) }
         }
@@ -111,10 +192,10 @@ final class Downloader: ObservableObject {
             throw DLError.notMedia(m)
         }
         let name = Naming.fileName(suggested: resp.suggestedFilename, url: u, mime: resp.mimeType ?? item.mime)
-        return try Naming.place(tmp, name: name)
+        return (tmp, name)
     }
 
-    private func viaPage(_ item: FoundMedia, _ web: WKWebView) async throws -> URL {
+    private func viaPage(_ item: FoundMedia, _ web: WKWebView) async throws -> (URL, String) {
         let fm = FileManager.default
         let tmp = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         fm.createFile(atPath: tmp.path, contents: nil)
@@ -158,10 +239,20 @@ final class Downloader: ObservableObject {
 
         let lowerType = type.lowercased()
         if lowerType.hasPrefix("text/") { throw DLError.notMedia(lowerType) }
-        let name = Naming.fileName(suggested: nil, url: URL(string: item.url), mime: type)
-        let saved = try Naming.place(tmp, name: name)
         ok = true
-        return saved
+        return (tmp, Naming.fileName(suggested: nil, url: URL(string: item.url), mime: type))
+    }
+}
+
+enum Hashing {
+    static func sha256(_ url: URL) throws -> String {
+        let h = try FileHandle(forReadingFrom: url)
+        defer { try? h.close() }
+        var hasher = SHA256()
+        while let data = try h.read(upToCount: 1 << 20), !data.isEmpty {
+            hasher.update(data: data)
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 }
 
@@ -219,6 +310,19 @@ enum Naming {
         "video/mp4": "mp4", "video/webm": "webm",
     ]
 
+    /// 用网页标题当文件名，扩展名沿用原来的；没有标题就用原来的名字
+    static func withTitle(_ title: String, fallback: String) -> String {
+        var t = title
+        for ch in ["/", "\\", ":", "*", "?", "\"", "<", ">", "|", "\n", "\r", "\t"] {
+            t = t.replacingOccurrences(of: ch, with: " ")
+        }
+        t = t.trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: ".")))
+        if t.count > 100 { t = String(t.prefix(100)) }
+        guard !t.isEmpty else { return fallback }
+        let ext = (fallback as NSString).pathExtension
+        return ext.isEmpty ? t : "\(t).\(ext)"
+    }
+
     static func fileName(suggested: String?, url: URL?, mime: String?) -> String {
         var base = suggested ?? ""
         if base.isEmpty || base.lowercased() == "unknown" {
@@ -231,7 +335,8 @@ enum Naming {
         }
         base = base.replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: ":", with: "_")
         if base.count > 120 { base = String(base.prefix(120)) }
-        if (base as NSString).pathExtension.isEmpty,
+        let ext = (base as NSString).pathExtension
+        if ext.isEmpty || ext.count > 5,
            let m = mime?.lowercased().split(separator: ";").first.map({ $0.trimmingCharacters(in: .whitespaces) }),
            let e = extByMime[m] {
             base += "." + e

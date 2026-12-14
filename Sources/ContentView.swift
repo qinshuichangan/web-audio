@@ -83,7 +83,7 @@ struct FoundListView: View {
                         .foregroundStyle(.secondary)
                 }
                 ForEach(model.found) { item in
-                    FoundRow(item: item, state: downloader.states[item.url]) {
+                    FoundRow(item: item, state: downloader.state(for: item)) {
                         downloader.start(item, in: model.webView)
                     }
                     .contextMenu {
@@ -131,6 +131,8 @@ struct FoundRow: View {
                     }
                 case .done(let url):
                     Text("已保存：\(url.lastPathComponent)").font(.caption).foregroundStyle(.green)
+                case .already(let url):
+                    Text("下载过了：\(url.lastPathComponent)").font(.caption).foregroundStyle(.secondary)
                 case .failed(let msg):
                     Text(msg).font(.caption).foregroundStyle(.red)
                 case nil:
@@ -141,7 +143,7 @@ struct FoundRow: View {
             switch state {
             case .running:
                 ProgressView()
-            case .done(let url):
+            case .done(let url), .already(let url):
                 ShareLink(item: url) { Image(systemName: "square.and.arrow.up") }
             case .failed:
                 Button("重试", action: download).buttonStyle(.bordered)

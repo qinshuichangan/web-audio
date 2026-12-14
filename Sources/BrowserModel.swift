@@ -8,6 +8,8 @@ struct FoundMedia: Identifiable {
     var mime: String
     let page: String
     let frame: WKFrameInfo?
+    let mainPage: String      // 发现它时，地址栏里的页面
+    var title: String         // 那个页面的标题（用来给文件命名）
 
     var isBlob: Bool { url.hasPrefix("blob:") }
 
@@ -74,6 +76,9 @@ final class BrowserModel: NSObject, ObservableObject {
         webView.allowsBackForwardNavigationGestures = true
 
         observers = [
+            webView.observe(\.title, options: [.new]) { [weak self] wv, _ in
+                Task { @MainActor in self?.titleChanged(wv) }
+            },
             webView.observe(\.url, options: [.new]) { [weak self] wv, _ in
                 Task { @MainActor in self?.urlChanged(wv.url) }
             },
@@ -133,7 +138,17 @@ final class BrowserModel: NSObject, ObservableObject {
             if found[i].mime.isEmpty && !mime.isEmpty { found[i].mime = mime }
             return
         }
-        found.insert(FoundMedia(url: url, how: how, mime: mime, page: page, frame: frame), at: 0)
+        found.insert(FoundMedia(url: url, how: how, mime: mime, page: page, frame: frame,
+                                mainPage: webView.url?.absoluteString ?? page,
+                                title: webView.title ?? ""), at: 0)
+    }
+
+    // 页面标题晚一点才出来时，补给这个页面上已经发现的音频
+    private func titleChanged(_ wv: WKWebView) {
+        guard let t = wv.title, !t.isEmpty, let cur = wv.url?.absoluteString else { return }
+        for i in found.indices where found[i].title.isEmpty && found[i].mainPage == cur {
+            found[i].title = t
+        }
     }
 }
 
