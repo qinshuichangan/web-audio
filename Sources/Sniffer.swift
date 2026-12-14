@@ -147,6 +147,68 @@ let snifferJS = #"""
     };
   } catch (e) {}
 
+  // 7. 点过（并且打开了）的链接做标记：变灰 + ✓
+  var isTop = (window.top === window);
+  var marks = {};
+  function norm(t) { return String(t || '').replace(/\s+/g, ' ').trim().slice(0, 100); }
+  function boxOf(el) {
+    if (!el || el.nodeType !== 1) return null;
+    var c = el.closest('a,button,[role="button"],[onclick]') || el;
+    var t = norm(c.innerText);
+    if (!t) return null;
+    while (c.parentElement && c.parentElement !== document.body &&
+           norm(c.parentElement.innerText) === t) c = c.parentElement;
+    return c;
+  }
+  function keyOf(box) { return location.pathname + '|' + norm(box.innerText); }
+  function ensureCss() {
+    if (document.getElementById('__wa_mark_css') || !document.head) return;
+    var st = document.createElement('style');
+    st.id = '__wa_mark_css';
+    st.textContent = '.__wa_visited{background-color:#e2e2e2 !important;opacity:.7;}' +
+      '.__wa_visited::after{content:" \u2713";color:#2e7d32;font-weight:bold;}';
+    document.head.appendChild(st);
+  }
+  function applyMarks() {
+    if (!isTop || !document.body) return;
+    var prefix = location.pathname + '|', has = false;
+    for (var k in marks) { if (k.indexOf(prefix) === 0) { has = true; break; } }
+    if (!has) return;
+    ensureCss();
+    var w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, null), n;
+    while ((n = w.nextNode())) {
+      if (!n.nodeValue || !n.nodeValue.trim()) continue;
+      var b = boxOf(n.parentElement);
+      if (b && marks[keyOf(b)] && !b.classList.contains('__wa_visited')) b.classList.add('__wa_visited');
+    }
+  }
+  window.__waSetMarks = function (list) {
+    marks = {};
+    (list || []).forEach(function (k) { marks[k] = 1; });
+    applyMarks();
+  };
+  if (window.__waMarks) window.__waSetMarks(window.__waMarks);
+
+  var lastClick = null;
+  if (isTop) {
+    document.addEventListener('click', function (e) {
+      try {
+        var b = boxOf(e.target);
+        if (!b) return;
+        lastClick = { box: b, time: Date.now() };
+        window.webkit.messageHandlers.wa.postMessage({ type: 'click', key: keyOf(b), page: location.href });
+      } catch (err) {}
+    }, true);
+    // 点了之后页面跳走：先标上，按「返回」回来时就是标好的
+    window.addEventListener('pagehide', function () {
+      if (lastClick && Date.now() - lastClick.time < 5000) {
+        ensureCss();
+        lastClick.box.classList.add('__wa_visited');
+      }
+    });
+    window.addEventListener('pageshow', applyMarks);
+  }
+
   // 6. 页面上已经有的播放器、音频链接、已加载的资源
   function scan() {
     try {
@@ -160,6 +222,7 @@ let snifferJS = #"""
       var res = performance.getEntriesByType('resource');
       for (var k = 0; k < res.length; k++) maybe(res[k].name, 'resource');
     } catch (e) {}
+    try { applyMarks(); } catch (e) {}
   }
 
   var timer = null;

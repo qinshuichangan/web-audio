@@ -60,6 +60,10 @@ final class BrowserModel: NSObject, ObservableObject {
     let webView: WKWebView
     private var observers: [NSKeyValueObservation] = []
     private static let lastURLKey = "lastURL"
+    private static let visitedKey = "visitedLinks"
+    /// 点过并打开了的链接（页面路径|链接文字）
+    private var visited: Set<String> = Set(UserDefaults.standard.stringArray(forKey: BrowserModel.visitedKey) ?? [])
+    private var pendingClick: (key: String, page: String, time: Date)?
 
     override init() {
         let config = WKWebViewConfiguration()
@@ -67,12 +71,12 @@ final class BrowserModel: NSObject, ObservableObject {
         config.mediaTypesRequiringUserActionForPlayback = []
         config.applicationNameForUserAgent = "Version/18.0 Mobile/15E148 Safari/604.1"
         let ucc = WKUserContentController()
-        ucc.addUserScript(WKUserScript(source: snifferJS, injectionTime: .atDocumentStart, forMainFrameOnly: false))
         config.userContentController = ucc
         webView = WKWebView(frame: .zero, configuration: config)
         super.init()
 
         ucc.add(MessageRelay(self), contentWorld: .page, name: "wa")
+        installScripts()
         webView.navigationDelegate = self
         webView.uiDelegate = self
         webView.allowsBackForwardNavigationGestures = true
@@ -118,8 +122,37 @@ final class BrowserModel: NSObject, ObservableObject {
         if webView.isLoading { webView.stopLoading() } else { webView.reload() }
     }
 
+    private var marksJSON: String {
+        let data = (try? JSONSerialization.data(withJSONObject: Array(visited))) ?? Data("[]".utf8)
+        return String(data: data, encoding: .utf8) ?? "[]"
+    }
+
+    /// 标记数据放在注入脚本的最前面，新打开的页面一开始就有
+    private func installScripts() {
+        let ucc = webView.configuration.userContentController
+        ucc.removeAllUserScripts()
+        ucc.addUserScript(WKUserScript(source: "window.__waMarks = \(marksJSON);",
+                                       injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        ucc.addUserScript(WKUserScript(source: snifferJS, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+    }
+
+    /// 已经打开着的页面（比如按返回回来的）也更新标记
+    func pushMarks() {
+        webView.evaluateJavaScript("window.__waSetMarks && window.__waSetMarks(\(marksJSON)); 0", completionHandler: nil)
+    }
+
     private func urlChanged(_ u: URL?) {
         guard let u else { return }
+        // 点了链接后 5 秒内跳到了别的页面，就算「点过」
+        if let p = pendingClick, Date().timeIntervalSince(p.time) < 5, u.absoluteString != p.page {
+            pendingClick = nil
+            if !visited.contains(p.key) {
+                visited.insert(p.key)
+                UserDefaults.standard.set(Array(visited), forKey: Self.visitedKey)
+                installScripts()
+            }
+        }
+        pushMarks()
         if !editingAddress { address = u.absoluteString }
         if u.scheme == "http" || u.scheme == "https" {
             UserDefaults.standard.set(u.absoluteString, forKey: Self.lastURLKey)
@@ -127,7 +160,14 @@ final class BrowserModel: NSObject, ObservableObject {
     }
 
     func receive(_ m: WKScriptMessage) {
-        guard let d = m.body as? [String: Any], let url = d["url"] as? String else { return }
+        guard let d = m.body as? [String: Any] else { return }
+        if d["type"] as? String == "click" {
+            if let key = d["key"] as? String, let page = d["page"] as? String {
+                pendingClick = (key, page, Date())
+            }
+            return
+        }
+        guard let url = d["url"] as? String else { return }
         add(url: url,
             how: d["how"] as? String ?? "",
             mime: d["mime"] as? String ?? "",
@@ -183,6 +223,10 @@ extension BrowserModel: WKNavigationDelegate, WKUIDelegate {
                  for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
         if navigationAction.targetFrame == nil { webView.load(navigationAction.request) }
         return nil
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        pushMarks()
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
