@@ -54,6 +54,8 @@ final class BrowserModel: NSObject, ObservableObject {
     @Published var isLoading = false
     @Published var progress: Double = 0
     var editingAddress = false
+    /// 发现新音频时调用（自动下载用）
+    var onFound: ((FoundMedia) -> Void)?
 
     let webView: WKWebView
     private var observers: [NSKeyValueObservation] = []
@@ -141,6 +143,20 @@ final class BrowserModel: NSObject, ObservableObject {
         found.insert(FoundMedia(url: url, how: how, mime: mime, page: page, frame: frame,
                                 mainPage: webView.url?.absoluteString ?? page,
                                 title: webView.title ?? ""), at: 0)
+        onFound?(found[0])
+    }
+
+    /// 下载完成时用的标题（发现时标题可能还没出来）
+    func titleFor(_ url: String) -> String {
+        guard let it = found.first(where: { $0.url == url }) else { return "" }
+        if !it.title.isEmpty { return it.title }
+        if webView.url?.absoluteString == it.mainPage { return webView.title ?? "" }
+        return ""
+    }
+
+    /// 还停在那个页面上的话，返回上一页
+    func goBack(from page: String) {
+        if webView.url?.absoluteString == page, webView.canGoBack { webView.goBack() }
     }
 
     // 页面标题晚一点才出来时，补给这个页面上已经发现的音频

@@ -94,26 +94,33 @@ final class Downloader: ObservableObject {
         refreshFiles()
     }
 
-    func start(_ item: FoundMedia, in web: WKWebView) {
+    /// 自动下载的音频下完、而且没有别的在下载时调用（用来返回上一页）
+    var onAutoDone: ((FoundMedia) -> Void)?
+
+    func start(_ item: FoundMedia, in web: WKWebView, auto: Bool = false, title: @escaping () -> String) {
         switch state(for: item) {
         case .running, .done, .already: return
         default: break
         }
-        // 标题还没拿到、而且还在同一个页面上，就用现在的标题
-        var title = item.title
-        if title.isEmpty, web.url?.absoluteString == item.mainPage { title = web.title ?? "" }
-
         states[item.url] = .running(0, 0)
         Task {
             do {
                 let (tmp, rawName) = try await fetch(item, web)
-                let name = Naming.withTitle(title, fallback: rawName)
-                states[item.url] = try await finish(tmp, name: name, url: item.url)
+                let name = UserDefaults.standard.bool(forKey: Settings.renameByTime)
+                    ? Naming.withTime(fallback: rawName)
+                    : Naming.withTitle(title(), fallback: rawName)
+                let result = try await finish(tmp, name: name, url: item.url)
+                states[item.url] = result
                 refreshFiles()
+                if auto, case .done = result, !isAnyRunning { onAutoDone?(item) }
             } catch {
                 states[item.url] = .failed(error.localizedDescription)
             }
         }
+    }
+
+    private var isAnyRunning: Bool {
+        states.values.contains { if case .running = $0 { return true } else { return false } }
     }
 
     /// 内容和已有文件一样就丢掉新下载的，否则按名字保存
@@ -244,6 +251,11 @@ final class Downloader: ObservableObject {
     }
 }
 
+enum Settings {
+    static let autoDownload = "autoDownload"
+    static let renameByTime = "renameByTime"
+}
+
 enum Hashing {
     static func sha256(_ url: URL) throws -> String {
         let h = try FileHandle(forReadingFrom: url)
@@ -309,6 +321,16 @@ enum Naming {
         "application/vnd.apple.mpegurl": "m3u8", "application/x-mpegurl": "m3u8", "audio/mpegurl": "m3u8",
         "video/mp4": "mp4", "video/webm": "webm",
     ]
+
+    /// 用下载完成的时间当文件名，扩展名沿用原来的
+    static func withTime(fallback: String) -> String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyyMMdd_HHmmss"
+        let ext = (fallback as NSString).pathExtension
+        let t = f.string(from: Date())
+        return ext.isEmpty ? t : "\(t).\(ext)"
+    }
 
     /// 用网页标题当文件名，扩展名沿用原来的；没有标题就用原来的名字
     static func withTitle(_ title: String, fallback: String) -> String {

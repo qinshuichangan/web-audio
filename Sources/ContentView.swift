@@ -13,6 +13,8 @@ struct ContentView: View {
     @FocusState private var addressFocused: Bool
     @State private var showFound = false
     @State private var showFiles = false
+    @AppStorage(Settings.autoDownload) private var autoDownload = false
+    @AppStorage(Settings.renameByTime) private var renameByTime = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -55,6 +57,13 @@ struct ContentView: View {
                 Button { downloader.refreshFiles(); showFiles = true } label: {
                     Image(systemName: "folder")
                 }
+                Spacer()
+                Menu {
+                    Toggle("自动下载（下完返回上一页）", isOn: $autoDownload)
+                    Toggle("用时间重命名", isOn: $renameByTime)
+                } label: {
+                    Image(systemName: autoDownload ? "gearshape.fill" : "gearshape")
+                }
             }
             .font(.title3)
             .padding(.horizontal, 24)
@@ -84,7 +93,7 @@ struct FoundListView: View {
                 }
                 ForEach(model.found) { item in
                     FoundRow(item: item, state: downloader.state(for: item)) {
-                        downloader.start(item, in: model.webView)
+                        downloader.start(item, in: model.webView) { model.titleFor(item.url) }
                     }
                     .contextMenu {
                         Button { UIPasteboard.general.string = item.url } label: {
