@@ -167,46 +167,152 @@ struct FoundRow: View {
 struct FilesView: View {
     @ObservedObject var downloader: Downloader
     @Environment(\.dismiss) private var dismiss
+    @State private var editMode: EditMode = .inactive
+    @State private var selection = Set<URL>()
+    @State private var exportURLs: [URL] = []
+    @State private var showExporter = false
+    @State private var renaming: URL?
+    @State private var newName = ""
+    @State private var renameError: String?
+
+    private var selecting: Bool { editMode.isEditing }
 
     var body: some View {
         NavigationStack {
-            List {
+            List(selection: $selection) {
                 if downloader.files.isEmpty {
                     Text("还没有下载的文件").foregroundStyle(.secondary)
                 } else {
                     Section(footer: Text("也可以在「文件」App →「我的 iPhone」→「网页音频」里找到。")) {
                         ForEach(downloader.files, id: \.self) { url in
-                            HStack {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(url.lastPathComponent).lineLimit(2)
-                                    Text(fileSize(url)).font(.caption).foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                ShareLink(item: url) { Image(systemName: "square.and.arrow.up") }
-                                    .buttonStyle(.borderless)
-                            }
-                            .swipeActions {
-                                Button(role: .destructive) { downloader.delete(url) } label: {
-                                    Label("删除", systemImage: "trash")
-                                }
-                            }
+                            row(url)
                         }
                     }
                 }
             }
-            .navigationTitle("已下载")
+            .environment(\.editMode, $editMode)
+            .navigationTitle(selecting ? "已选 \(selection.count) 个" : "已下载")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    if selecting {
+                        Button(selection.count == downloader.files.count ? "全不选" : "全选") {
+                            if selection.count == downloader.files.count {
+                                selection.removeAll()
+                            } else {
+                                selection = Set(downloader.files)
+                            }
+                        }
+                    } else {
+                        Button("选择") { editMode = .active }
+                            .disabled(downloader.files.isEmpty)
+                    }
+                }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { dismiss() }
+                    if selecting {
+                        Button("取消") { editMode = .inactive; selection.removeAll() }
+                    } else {
+                        Button("完成") { dismiss() }
+                    }
+                }
+                ToolbarItem(placement: .bottomBar) {
+                    if selecting {
+                        Button {
+                            exportURLs = downloader.files.filter { selection.contains($0) }
+                            showExporter = true
+                        } label: {
+                            Label("导出到「文件」（\(selection.count)）", systemImage: "square.and.arrow.down.on.square")
+                        }
+                        .disabled(selection.isEmpty)
+                    }
                 }
             }
+            .sheet(isPresented: $showExporter) {
+                FolderExporter(urls: exportURLs) { done in
+                    showExporter = false
+                    if done { editMode = .inactive; selection.removeAll() }
+                }
+                .ignoresSafeArea()
+            }
+            .alert("重命名", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
+                TextField("新名字", text: $newName)
+                Button("取消", role: .cancel) { renaming = nil }
+                Button("确定") {
+                    if let url = renaming { renameError = downloader.rename(url, to: newName) }
+                    renaming = nil
+                }
+            } message: {
+                Text("不写扩展名的话，会沿用原来的（.\(renaming?.pathExtension ?? "")）")
+            }
+            .alert("没能重命名", isPresented: Binding(get: { renameError != nil }, set: { if !$0 { renameError = nil } })) {
+                Button("好") { renameError = nil }
+            } message: {
+                Text(renameError ?? "")
+            }
         }
+    }
+
+    private func row(_ url: URL) -> some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(url.lastPathComponent).lineLimit(2)
+                Text(fileSize(url)).font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            if !selecting {
+                ShareLink(item: url) { Image(systemName: "square.and.arrow.up") }
+                    .buttonStyle(.borderless)
+            }
+        }
+        .swipeActions {
+            Button(role: .destructive) { downloader.delete(url) } label: {
+                Label("删除", systemImage: "trash")
+            }
+            Button { startRename(url) } label: {
+                Label("重命名", systemImage: "pencil")
+            }
+            .tint(.orange)
+        }
+        .contextMenu {
+            Button { startRename(url) } label: { Label("重命名", systemImage: "pencil") }
+        }
+    }
+
+    private func startRename(_ url: URL) {
+        newName = url.deletingPathExtension().lastPathComponent
+        renaming = url
     }
 
     private func fileSize(_ url: URL) -> String {
         let n = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
         return mb(Int64(n))
+    }
+}
+
+/// 系统的「存储到文件」：选一个文件夹，把这些文件复制过去
+struct FolderExporter: UIViewControllerRepresentable {
+    let urls: [URL]
+    let onFinish: (Bool) -> Void
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(forExporting: urls, asCopy: true)
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
+
+    func makeCoordinator() -> Coordinator { Coordinator(onFinish: onFinish) }
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let onFinish: (Bool) -> Void
+        init(onFinish: @escaping (Bool) -> Void) { self.onFinish = onFinish }
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            onFinish(true)
+        }
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            onFinish(false)
+        }
     }
 }
 

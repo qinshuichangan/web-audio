@@ -97,6 +97,37 @@ final class Downloader: ObservableObject {
     /// 自动下载的音频下完、而且没有别的在下载时调用（用来返回上一页）
     var onAutoDone: ((FoundMedia) -> Void)?
 
+    /// 手动重命名。没写扩展名就沿用原来的。返回错误信息，成功返回 nil
+    func rename(_ url: URL, to input: String) -> String? {
+        var name = Naming.clean(input)
+        if name.isEmpty { return "名字不能是空的" }
+        let oldExt = url.pathExtension
+        if !oldExt.isEmpty, (name as NSString).pathExtension.lowercased() != oldExt.lowercased() {
+            name += "." + oldExt
+        }
+        let oldName = url.lastPathComponent
+        if name == oldName { return nil }
+        let dest = Self.folder.appendingPathComponent(name)
+        // 只改大小写时目标「已存在」其实是自己
+        if FileManager.default.fileExists(atPath: dest.path), name.lowercased() != oldName.lowercased() {
+            return "已经有叫「\(name)」的文件了"
+        }
+        do {
+            try FileManager.default.moveItem(at: url, to: dest)
+        } catch {
+            return error.localizedDescription
+        }
+        if let h = hashIndex.removeValue(forKey: oldName) { hashIndex[name] = h }
+        for (k, v) in urlIndex where v == oldName { urlIndex[k] = name }
+        for (k, v) in states {
+            if v == .done(url) { states[k] = .done(dest) }
+            if v == .already(url) { states[k] = .already(dest) }
+        }
+        saveIndex()
+        refreshFiles()
+        return nil
+    }
+
     func start(_ item: FoundMedia, in web: WKWebView, auto: Bool = false, title: @escaping () -> String) {
         switch state(for: item) {
         case .running, .done, .already: return
@@ -334,15 +365,21 @@ enum Naming {
 
     /// 用网页标题当文件名，扩展名沿用原来的；没有标题就用原来的名字
     static func withTitle(_ title: String, fallback: String) -> String {
-        var t = title
+        let t = clean(title)
+        guard !t.isEmpty else { return fallback }
+        let ext = (fallback as NSString).pathExtension
+        return ext.isEmpty ? t : "\(t).\(ext)"
+    }
+
+    /// 去掉文件名里不能用的字符
+    static func clean(_ s: String) -> String {
+        var t = s
         for ch in ["/", "\\", ":", "*", "?", "\"", "<", ">", "|", "\n", "\r", "\t"] {
             t = t.replacingOccurrences(of: ch, with: " ")
         }
         t = t.trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: ".")))
         if t.count > 100 { t = String(t.prefix(100)) }
-        guard !t.isEmpty else { return fallback }
-        let ext = (fallback as NSString).pathExtension
-        return ext.isEmpty ? t : "\(t).\(ext)"
+        return t
     }
 
     static func fileName(suggested: String?, url: URL?, mime: String?) -> String {
