@@ -26,7 +26,7 @@ final class Downloader: ObservableObject {
     @Published var states: [String: DLState] = [:]
     @Published var files: [URL] = []
 
-    static var folder: URL {
+    nonisolated static var folder: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
     }
 
